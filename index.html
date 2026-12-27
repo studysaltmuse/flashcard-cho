@@ -6,7 +6,7 @@
 <meta name="theme-color" content="#faf6ec">
 <meta name="color-scheme" content="light">
 <title>暗記カード帖 — めくって覚える、切って使える</title>
-<meta name="description" content="暗記カードを作ってめくり学習し、A4に印刷して切り取れる実用ツール。習熟度と記録はこの端末に保存されます。">
+<meta name="description" content="暗記カードを作ってめくり学習し、忘れかけた頃に再出題する間隔反復つき暗記帖。A4に印刷して切り取れます。記録はこの端末に保存されます。">
 <style>
 :root{
   --paper:#faf6ec; --card:#fffdf6; --ink:#2b2a26; --muted:#6d675a;
@@ -67,6 +67,10 @@ main{display:grid;grid-template-columns:minmax(0,1.25fr) minmax(300px,.75fr);gap
 .progress{height:8px;background:#e9e1cd;border-radius:999px;overflow:hidden;margin-top:18px}
 .progress i{display:block;height:100%;width:0;background:var(--sage);border-radius:999px;transition:width .3s ease}
 .session{color:var(--muted);font-size:14px;margin-top:8px;font-variant-numeric:tabular-nums}
+.due-banner{display:flex;flex-wrap:wrap;gap:6px 14px;align-items:baseline;background:#f3ecd9;border:1px solid var(--line);border-left:4px solid var(--red);border-radius:var(--r-m);padding:10px 14px;margin-bottom:14px}
+.due-banner b{font-family:var(--serif);font-size:19px;color:var(--red);font-variant-numeric:tabular-nums}
+.due-banner span{color:var(--muted);font-size:13px}
+.row .meta .due{font-size:12px;color:var(--muted);font-variant-numeric:tabular-nums}
 .empty{border:1.5px dashed var(--line);border-radius:var(--r-l);padding:48px 24px;text-align:center;color:var(--muted);background:rgba(255,253,246,.6)}
 /* ---- list ---- */
 .toolbar{display:flex;gap:10px;flex-wrap:wrap;margin-bottom:14px}
@@ -143,7 +147,9 @@ footer{margin-top:40px;color:var(--muted);font-size:13px;border-top:1px solid va
           <select id="studyFilter" aria-label="出題範囲"></select>
           <button class="btn" id="shuffleBtn">シャッフルして始める</button>
           <label style="display:flex;align-items:center;gap:6px;min-height:44px"><input type="checkbox" id="weakOnly" style="width:20px;height:20px"> 苦手だけ</label>
+          <label style="display:flex;align-items:center;gap:6px;min-height:44px"><input type="checkbox" id="dueOnly" checked style="width:20px;height:20px"> 期限が来たものだけ</label>
         </div>
+        <div class="due-banner" id="dueBanner" aria-live="polite"></div>
         <div id="stage"></div>
         <div class="progress" aria-hidden="true"><i id="progBar"></i></div>
         <p class="session" id="sessionInfo" aria-live="polite"></p>
@@ -213,11 +219,11 @@ footer{margin-top:40px;color:var(--muted);font-size:13px;border-top:1px solid va
           <input type="file" id="importFile" accept=".json,.txt,.tsv" hidden>
           <button class="btn" id="sampleBtn">見本カードを足す</button>
         </div>
-        <p class="note">読み込みは「表[TAB]裏[TAB]タグ」の行形式にも対応します。同じ表のカードは重ねて足しません。</p>
+        <p class="note">「わかった」は習熟度に応じて次回を1日後・3日後・7日後・14日後へ送り、「まだ」は今日のうちに再出題します。読み込みは「表[TAB]裏[TAB]タグ」の行形式にも対応します。同じ表のカードは重ねて足しません。</p>
       </div>
     </aside>
   </main>
-  <footer>記録はこの端末のブラウザにだけ保存されます。キーボード: Space=裏返す、1=まだ、2=わかった。</footer>
+  <footer>記録はこの端末のブラウザにだけ保存されます。キーボード: Space=裏返す、裏を見てから 1=まだ、2=わかった。</footer>
 </div>
 <div id="printArea" aria-hidden="true"></div>
 <div id="toast" role="status"></div>
@@ -228,6 +234,20 @@ const KEY="flashcard-cho-v1";
 const $=id=>document.getElementById(id);
 const esc=s=>String(s).replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
 const clampM=v=>Math.max(0,Math.min(3,Math.round(Number(v)||0)));
+const INTERVALS=[1,3,7,14]; // mastery 0..3 で「わかった」したときの次回までの日数
+function dateKey(d){return d.getFullYear()+"-"+String(d.getMonth()+1).padStart(2,"0")+"-"+String(d.getDate()).padStart(2,"0");}
+function todayKey(){return dateKey(new Date());}
+function addDays(key,n){const[y,m,d]=key.split("-").map(Number);return dateKey(new Date(y,m-1,d+n));}
+function validDue(v){if(typeof v!=="string"||!/^\d{4}-\d{2}-\d{2}$/.test(v))return "";
+  const[y,m,d]=v.split("-").map(Number);const dt=new Date(y,m-1,d);
+  return dt.getFullYear()===y&&dt.getMonth()===m-1&&dt.getDate()===d?v:"";}
+function dueOf(c){return c.due||todayKey();} // 旧データ（期限なし）は今日が期限
+function isDue(c){return dueOf(c)<=todayKey();}
+function dueLabel(c){const due=dueOf(c),t=todayKey();
+  if(due<t){const days=Math.round((new Date(t)-new Date(due))/864e5);return days+"日過ぎ";}
+  if(due===t)return"今日";
+  if(due===addDays(t,1))return"明日";
+  const[,m,d]=due.split("-").map(Number);return m+"/"+d;}
 
 function sanitize(raw){
   const out={cards:[],reviews:0};
@@ -240,7 +260,7 @@ function sanitize(raw){
       if(!front||!back||seen.has(front))continue;
       seen.add(front);
       out.cards.push({id:typeof c.id==="string"&&c.id?c.id:"c"+Math.random().toString(36).slice(2,9),
-        front,back,tag:typeof c.tag==="string"?c.tag.trim().slice(0,24):"",mastery:clampM(c.mastery)});
+        front,back,tag:typeof c.tag==="string"?c.tag.trim().slice(0,24):"",mastery:clampM(c.mastery),due:validDue(c.due)});
     }
   }
   out.reviews=Math.max(0,Math.floor(Number(raw.reviews)||0));
@@ -276,8 +296,17 @@ function titleFor(n){let cur=TITLES[0],next=null;
 /* ---------- study ---------- */
 let queue=[],qIndex=0,flipped=false,session={done:0,good:0,total:0};
 function studyPool(){
-  const tag=$("studyFilter").value,weak=$("weakOnly").checked;
-  return state.cards.filter(c=>(!tag||c.tag===tag)&&(!weak||c.mastery<2));
+  const tag=$("studyFilter").value,weak=$("weakOnly").checked,dueOnly=$("dueOnly").checked;
+  return state.cards.filter(c=>(!tag||c.tag===tag)&&(!weak||c.mastery<2)&&(!dueOnly||isDue(c)))
+    .sort((a,b)=>dueOf(a).localeCompare(dueOf(b))||a.mastery-b.mastery);
+}
+function renderDueBanner(){
+  const due=state.cards.filter(isDue).length;
+  const future=state.cards.filter(c=>!isDue(c)).map(dueOf).sort();
+  $("dueBanner").innerHTML=state.cards.length===0
+    ?"<span>カードを足すと、忘れかけた頃にここへ期限が出ます。</span>"
+    :due>0?"<b>今日の期限 "+due+"枚</b><span>過ぎたものから先に出題します。"+(future.length?"次は "+dueLabel({due:future[0]})+"。":"")+"</span>"
+    :"<b>今日の分は終わり</b><span>次回の期限は "+dueLabel({due:future[0]})+" です。期限を外せば先取り復習もできます。</span>";
 }
 function startSession(shuffle){
   const pool=studyPool().slice();
@@ -291,13 +320,14 @@ function dots(m){let s="";for(let i=0;i<3;i++)s+=i<m?"●":'<span class="off">�
 function renderStage(){
   const stage=$("stage"),card=currentCard();
   const has=!!card;
-  $("gradeBad").disabled=$("gradeGood").disabled=$("flipBtn").disabled=!has;
+  $("flipBtn").disabled=!has;
+  $("gradeBad").disabled=$("gradeGood").disabled=!has||!flipped;
   if(!has){
     stage.innerHTML=state.cards.length===0
       ?'<div class="empty">まだカードがありません。<br>右のフォームか「見本カードを足す」から始めましょう。</div>'
       :(session.total>0&&session.done>=session.total
-        ?'<div class="empty">この束はおしまい。'+session.total+'枚中 '+session.good+'枚「わかった」でした。<br>シャッフルして、もう一周どうぞ。</div>'
-        :'<div class="empty">この条件のカードはありません。範囲を変えてみてください。</div>');
+        ?'<div class="empty">この束はおしまい。'+session.total+'枚中 '+session.good+'枚「わかった」でした。<br>「わかった」分は次回の期限まで休みます。</div>'
+        :'<div class="empty">この条件のカードはありません。期限が来たものだけを外すか、範囲を変えてみてください。</div>');
   }else{
     const longF=card.front.length>40?" long":"",longB=card.back.length>40?" long":"";
     stage.innerHTML=
@@ -316,9 +346,11 @@ function renderStage(){
   renderStats();
 }
 function flip(){if(!currentCard())return;flipped=!flipped;
-  const el=$("flipCard");if(el)el.classList.toggle("flipped",flipped);}
+  const el=$("flipCard");if(el)el.classList.toggle("flipped",flipped);
+  $("gradeBad").disabled=$("gradeGood").disabled=!flipped;}
 function grade(good){
-  const card=currentCard();if(!card)return;
+  const card=currentCard();if(!card||!flipped)return;
+  card.due=good?addDays(todayKey(),INTERVALS[card.mastery]):todayKey();
   card.mastery=clampM(card.mastery+(good?1:-1));
   state.reviews++;session.done++;if(good)session.good++;
   persist();
@@ -332,6 +364,7 @@ $("gradeBad").addEventListener("click",()=>grade(false));
 $("shuffleBtn").addEventListener("click",()=>startSession(true));
 $("studyFilter").addEventListener("change",()=>startSession(false));
 $("weakOnly").addEventListener("change",()=>startSession(false));
+$("dueOnly").addEventListener("change",()=>startSession(false));
 document.addEventListener("keydown",e=>{
   if($("panel-study").hidden)return;
   if(/INPUT|TEXTAREA|SELECT/.test(document.activeElement.tagName))return;
@@ -355,7 +388,7 @@ function renderList(){
   $("cardList").innerHTML=rows.length?rows.map(c=>
     '<div class="row"><div class="front">'+esc(c.front)+'</div><div class="back">'+esc(c.back)+'</div>'
     +'<div class="meta">'+(c.tag?'<span class="tag">'+esc(c.tag)+"</span>":"")
-    +'<span class="dots" title="習熟度">'+dots(c.mastery)+"</span>"
+    +'<span class="dots" title="習熟度">'+dots(c.mastery)+'</span><span class="due">次回: '+dueLabel(c)+"</span>"
     +'<span class="ops"><button data-edit="'+esc(c.id)+'">直す</button><button class="del" data-del="'+esc(c.id)+'">消す</button></span></div></div>'
   ).join(""):'<div class="empty">条件に合うカードがありません。</div>';
   $("cardList").querySelectorAll("[data-edit]").forEach(b=>b.addEventListener("click",()=>startEdit(b.dataset.edit)));
@@ -388,7 +421,7 @@ $("cardForm").addEventListener("submit",e=>{
     if(c){c.front=front;c.back=back;c.tag=tag;}
     toast("カードを直しました。");
   }else{
-    state.cards.push({id:"c"+Date.now().toString(36)+Math.random().toString(36).slice(2,6),front,back,tag,mastery:0});
+    state.cards.push({id:"c"+Date.now().toString(36)+Math.random().toString(36).slice(2,6),front,back,tag,mastery:0,due:todayKey()});
     toast("カードを足しました（"+state.cards.length+"枚目）。");
   }
   persist();endEdit();refreshAll();
@@ -396,6 +429,7 @@ $("cardForm").addEventListener("submit",e=>{
 
 /* ---------- stats / print / io ---------- */
 function renderStats(){
+  renderDueBanner();
   $("stTotal").textContent=state.cards.length;
   $("stMastered").textContent=masteredCount();
   $("stReviews").textContent=state.reviews;
@@ -468,14 +502,14 @@ $("importFile").addEventListener("change",async e=>{
   let added=0;
   for(const c of incoming){if(have.has(c.front))continue;have.add(c.front);
     state.cards.push({id:"c"+Date.now().toString(36)+added+Math.random().toString(36).slice(2,5),
-      front:c.front,back:c.back,tag:c.tag||"",mastery:clampM(c.mastery)});added++;}
+      front:c.front,back:c.back,tag:c.tag||"",mastery:clampM(c.mastery),due:validDue(c.due)||todayKey()});added++;}
   persist();refreshAll();
   toast(added?added+"枚を読み込みました。":"新しいカードはありませんでした（重複か形式違い）。");
 });
 $("sampleBtn").addEventListener("click",()=>{
   const have=new Set(state.cards.map(c=>c.front));let added=0;
   for(const[f,b,t]of SAMPLES){if(have.has(f))continue;
-    state.cards.push({id:"c"+Date.now().toString(36)+added,front:f,back:b,tag:t,mastery:0});added++;}
+    state.cards.push({id:"c"+Date.now().toString(36)+added,front:f,back:b,tag:t,mastery:0,due:todayKey()});added++;}
   persist();refreshAll();
   toast(added?"見本を"+added+"枚足しました。":"見本はもう入っています。");
 });
