@@ -104,6 +104,16 @@ main{display:grid;grid-template-columns:minmax(0,1.25fr) minmax(300px,.75fr);gap
 .stats div{background:var(--paper);border:1px solid var(--line);border-radius:var(--r-m);padding:10px 4px}
 .stats b{display:block;font-size:24px;font-variant-numeric:tabular-nums}
 .stats span{font-size:12px;color:var(--muted)}
+.log-head{display:flex;justify-content:space-between;align-items:baseline;margin:16px 0 8px;font-size:13px;color:var(--muted)}
+.log-head b{font-family:var(--serif);font-size:16px;color:var(--indigo);font-variant-numeric:tabular-nums}
+.logbars{display:flex;align-items:end;gap:4px;height:64px;border-bottom:1px solid var(--line);padding-top:6px}
+.logbars i{flex:1;min-width:0;background:var(--sage);border-radius:3px 3px 0 0;min-height:2px}
+.logbars i.zero{background:#e9e1cd}
+.logbars i.today{background:var(--red)}
+.log-days{display:flex;gap:4px;margin-top:4px}
+.log-days span{flex:1;min-width:0;text-align:center;font-size:10px;color:var(--muted);font-variant-numeric:tabular-nums}
+.missed{margin-top:12px;text-align:left;display:inline-block}
+.missed b{color:var(--red)}
 .side-ops{display:grid;gap:8px}
 .side-ops .btn{width:100%}
 #toast{position:fixed;left:50%;bottom:24px;transform:translate(-50%,16px);background:var(--ink);color:var(--paper);
@@ -157,6 +167,7 @@ footer{margin-top:40px;color:var(--muted);font-size:13px;border-top:1px solid va
           <button class="btn bad" id="gradeBad" disabled>まだ（1）</button>
           <button class="btn good" id="gradeGood" disabled>わかった（2）</button>
           <button class="btn" id="flipBtn" disabled>裏返す（Space）</button>
+          <button class="btn" id="undoBtn" disabled>ひとつ戻す（U）</button>
         </div>
       </div>
 
@@ -206,8 +217,9 @@ footer{margin-top:40px;color:var(--muted);font-size:13px;border-top:1px solid va
         <div class="stats">
           <div><b id="stTotal">0</b><span>カード</span></div>
           <div><b id="stMastered">0</b><span>覚えた</span></div>
-          <div><b id="stReviews">0</b><span>めくった回数</span></div>
+          <div><b id="stReviews">0</b><span>判定した回数</span></div>
         </div>
+        <div id="studyLog"></div>
       </div>
 
       <div class="panel">
@@ -223,7 +235,7 @@ footer{margin-top:40px;color:var(--muted);font-size:13px;border-top:1px solid va
       </div>
     </aside>
   </main>
-  <footer>記録はこの端末のブラウザにだけ保存されます。キーボード: Space=裏返す、裏を見てから 1=まだ、2=わかった。</footer>
+  <footer>記録はこの端末のブラウザにだけ保存されます。キーボード: Space=裏返す、裏を見てから 1=まだ、2=わかった、U=ひとつ戻す。</footer>
 </div>
 <div id="printArea" aria-hidden="true"></div>
 <div id="toast" role="status"></div>
@@ -249,8 +261,30 @@ function dueLabel(c){const due=dueOf(c),t=todayKey();
   if(due===addDays(t,1))return"明日";
   const[,m,d]=due.split("-").map(Number);return m+"/"+d;}
 
+function sanitizeLog(raw){
+  const out={};
+  if(!raw||typeof raw!=="object"||Array.isArray(raw))return out;
+  for(const k of Object.keys(raw).sort()){
+    const n=Math.floor(Number(raw[k])||0);
+    if(validDue(k)&&n>0)out[k]=Math.min(9999,n);
+  }
+  const keys=Object.keys(out);
+  for(const k of keys.slice(0,Math.max(0,keys.length-90)))delete out[k];
+  return out;
+}
+function streakDays(log,today){
+  let n=0,key=today;
+  if(!(log[key]>0))key=addDays(key,-1); // 今日まだでも昨日までの連続は切らない
+  while(log[key]>0&&n<366){n++;key=addDays(key,-1);}
+  return n;
+}
+function logSeries(log,today,days){
+  const out=[];
+  for(let i=days-1;i>=0;i--){const k=addDays(today,-i);out.push({key:k,count:log[k]||0});}
+  return out;
+}
 function sanitize(raw){
-  const out={cards:[],reviews:0};
+  const out={cards:[],reviews:0,log:{}};
   if(!raw||typeof raw!=="object")return out;
   if(Array.isArray(raw.cards)){
     const seen=new Set();
@@ -264,6 +298,7 @@ function sanitize(raw){
     }
   }
   out.reviews=Math.max(0,Math.floor(Number(raw.reviews)||0));
+  out.log=sanitizeLog(raw.log);
   return out;
 }
 function load(){
@@ -294,7 +329,7 @@ function titleFor(n){let cur=TITLES[0],next=null;
   return{cur,next};}
 
 /* ---------- study ---------- */
-let queue=[],qIndex=0,flipped=false,session={done:0,good:0,total:0};
+let queue=[],qIndex=0,flipped=false,session={done:0,good:0,total:0,missed:[]},lastGrade=null;
 function studyPool(){
   const tag=$("studyFilter").value,weak=$("weakOnly").checked,dueOnly=$("dueOnly").checked;
   return state.cards.filter(c=>(!tag||c.tag===tag)&&(!weak||c.mastery<2)&&(!dueOnly||isDue(c)))
@@ -311,8 +346,8 @@ function renderDueBanner(){
 function startSession(shuffle){
   const pool=studyPool().slice();
   if(shuffle)for(let i=pool.length-1;i>0;i--){const j=Math.floor(Math.random()*(i+1));[pool[i],pool[j]]=[pool[j],pool[i]];}
-  queue=pool.map(c=>c.id);qIndex=0;flipped=false;
-  session={done:0,good:0,total:queue.length};
+  queue=pool.map(c=>c.id);qIndex=0;flipped=false;lastGrade=null;
+  session={done:0,good:0,total:queue.length,missed:[]};
   renderStage();
 }
 function currentCard(){return state.cards.find(c=>c.id===queue[qIndex])||null;}
@@ -321,12 +356,14 @@ function renderStage(){
   const stage=$("stage"),card=currentCard();
   const has=!!card;
   $("flipBtn").disabled=!has;
+  $("undoBtn").disabled=!lastGrade;
   $("gradeBad").disabled=$("gradeGood").disabled=!has||!flipped;
   if(!has){
     stage.innerHTML=state.cards.length===0
       ?'<div class="empty">まだカードがありません。<br>右のフォームか「見本カードを足す」から始めましょう。</div>'
       :(session.total>0&&session.done>=session.total
-        ?'<div class="empty">この束はおしまい。'+session.total+'枚中 '+session.good+'枚「わかった」でした。<br>「わかった」分は次回の期限まで休みます。</div>'
+        ?'<div class="empty">この束はおしまい。'+session.total+'枚中 '+session.good+'枚「わかった」でした。<br>「わかった」分は次回の期限まで休みます。'
+          +(session.missed.length?'<div class="missed"><b>「まだ」だったもの</b><br>'+session.missed.map(esc).join('<br>')+'</div>':'')+'</div>'
         :'<div class="empty">この条件のカードはありません。期限が来たものだけを外すか、範囲を変えてみてください。</div>');
   }else{
     const longF=card.front.length>40?" long":"",longB=card.back.length>40?" long":"";
@@ -350,17 +387,36 @@ function flip(){if(!currentCard())return;flipped=!flipped;
   $("gradeBad").disabled=$("gradeGood").disabled=!flipped;}
 function grade(good){
   const card=currentCard();if(!card||!flipped)return;
-  card.due=good?addDays(todayKey(),INTERVALS[card.mastery]):todayKey();
+  const today=todayKey();
+  lastGrade={id:card.id,mastery:card.mastery,due:card.due,reviews:state.reviews,
+    qIndex,queueLen:queue.length,date:today,logCount:state.log[today]||0,
+    session:{done:session.done,good:session.good,total:session.total,missed:session.missed.slice()}};
+  card.due=good?addDays(today,INTERVALS[card.mastery]):today;
   card.mastery=clampM(card.mastery+(good?1:-1));
   state.reviews++;session.done++;if(good)session.good++;
+  else if(!session.missed.includes(card.front))session.missed.push(card.front);
+  state.log[today]=(state.log[today]||0)+1;
+  state.log=sanitizeLog(state.log);
   persist();
   qIndex++;flipped=false;
   if(!good&&queue.length>1){queue.push(card.id);session.total++;}
   renderStage();renderList();
 }
+function undoGrade(){
+  if(!lastGrade)return;
+  const snap=lastGrade;lastGrade=null;
+  const card=state.cards.find(c=>c.id===snap.id);
+  if(card){card.mastery=snap.mastery;card.due=snap.due;}
+  state.reviews=snap.reviews;
+  if(snap.logCount>0)state.log[snap.date]=snap.logCount;else delete state.log[snap.date];
+  queue.length=snap.queueLen;qIndex=snap.qIndex;session=snap.session;flipped=true;
+  persist();renderStage();renderList();
+  toast("判定をひとつ戻しました。");
+}
 $("flipBtn").addEventListener("click",flip);
 $("gradeGood").addEventListener("click",()=>grade(true));
 $("gradeBad").addEventListener("click",()=>grade(false));
+$("undoBtn").addEventListener("click",undoGrade);
 $("shuffleBtn").addEventListener("click",()=>startSession(true));
 $("studyFilter").addEventListener("change",()=>startSession(false));
 $("weakOnly").addEventListener("change",()=>startSession(false));
@@ -371,6 +427,7 @@ document.addEventListener("keydown",e=>{
   if(e.code==="Space"){e.preventDefault();flip();}
   else if(e.key==="1")grade(false);
   else if(e.key==="2")grade(true);
+  else if(e.key==="u"||e.key==="U")undoGrade();
 });
 
 /* ---------- list / form ---------- */
@@ -436,6 +493,15 @@ function renderStats(){
   const{cur,next}=titleFor(masteredCount());
   $("titleBadge").textContent=cur[1];
   $("titleNext").textContent=next?"あと"+(next[0]-masteredCount())+"枚覚えると「"+next[1]+"」":"最高位です";
+  const today=todayKey(),series=logSeries(state.log,today,14);
+  const max=Math.max(1,...series.map(d=>d.count));
+  const streak=streakDays(state.log,today);
+  $("studyLog").innerHTML='<div class="log-head"><span>直近14日の判定</span><b>'
+    +(streak?"連続 "+streak+" 日":"まだ記録なし")+'</b></div>'
+    +'<div class="logbars" role="img" aria-label="直近14日の判定回数。今日は'+(state.log[today]||0)+'回、連続'+streak+'日">'
+    +series.map(d=>'<i class="'+(d.key===today?"today":d.count?"":"zero")+'" style="height:'
+      +(d.count?Math.max(10,Math.round(d.count/max*100)):4)+'%" title="'+d.key+" "+d.count+'回"></i>').join("")
+    +'</div><div class="log-days">'+series.map((d,i)=>'<span>'+(i%2===1||i===13?Number(d.key.slice(8)):"")+'</span>').join("")+"</div>";
 }
 function sheetPages(side){
   const per=Number($("perPage").value),cols=per===8?2:3;
@@ -492,7 +558,9 @@ $("importFile").addEventListener("change",async e=>{
   const file=e.target.files[0];e.target.value="";if(!file)return;
   const text=await file.text();
   let incoming=[];
-  try{const parsed=JSON.parse(text);incoming=sanitize(parsed).cards;}
+  try{const parsed=JSON.parse(text);const clean=sanitize(parsed);incoming=clean.cards;
+    for(const k of Object.keys(clean.log))state.log[k]=Math.max(state.log[k]||0,clean.log[k]);
+    state.log=sanitizeLog(state.log);}
   catch(err){
     incoming=text.split(/\r?\n/).map(line=>line.split("\t"))
       .filter(p=>p.length>=2&&p[0].trim()&&p[1].trim())
